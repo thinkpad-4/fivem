@@ -7,14 +7,53 @@
 #include <fxScripting.h>
 
 #include "CrossBuildRuntime.h"
+#include "GameInit.h"
 
 static int32_t (*g_weatherGetTypeIndex)(void*, const char*);
 
 struct CWeatherType
 {
 	uint32_t hashName;
-	char pad4[0xC0];
+	float sun;
+	float cloud;
+	float windMin;
+	float windMax;
+	float rain;
+	float snow;
+	float snowMist;
+	float fog;
+	bool lightning;
+	bool sandstorm;
+	int32_t dropSettingIndex;
+	int32_t mistSettingIndex;
+	int32_t groundSettingIndex;
+	float rippleBumpiness;
+	float rippleMinBumpiness;
+	float rippleMaxBumpiness;
+	float rippleBumpinessWindScale;
+	float rippleSpeed;
+	float rippleDisturb;
+	float rippleVelocityTransfer;
+	float oceanBumpiness;
+	float deepOceanScale;
+	float oceanNoiseMinAmplitude;
+	float oceanWaveAmplitude;
+	float shoreWaveAmplitude;
+	float oceanWaveWindScale;
+	float shoreWaveWindScale;
+	float oceanWaveMinAmplitude;
+	float shoreWaveMinAmplitude;
+	float oceanWaveMaxAmplitude;
+	float shoreWaveMaxAmplitude;
+	float oceanFoamIntensity;
+	char timeCycleFilename[64];
+	uint32_t cloudSettingsName;
 };
+
+static_assert(sizeof(CWeatherType) == 0xC4);
+static_assert(offsetof(CWeatherType, rippleBumpiness) == 0x34);
+static_assert(offsetof(CWeatherType, oceanFoamIntensity) == 0x7C);
+static_assert(offsetof(CWeatherType, cloudSettingsName) == 0xC0);
 
 template <int Build>
 struct CWeather
@@ -51,6 +90,85 @@ static bool* g_weatherNetFlag;
 
 static uint8_t g_customWeatherCycles[256];
 static uint8_t g_customWeatherCycleTimeMults[256];
+
+static std::map<uint32_t, CWeatherType> g_weatherTypeBackups;
+
+// names as used in weather.xml
+static const std::map<std::string, float CWeatherType::*, std::less<>> g_weatherTypeFloats = {
+	{ "Sun", &CWeatherType::sun },
+	{ "Cloud", &CWeatherType::cloud },
+	{ "WindMin", &CWeatherType::windMin },
+	{ "WindMax", &CWeatherType::windMax },
+	{ "Rain", &CWeatherType::rain },
+	{ "Snow", &CWeatherType::snow },
+	{ "SnowMist", &CWeatherType::snowMist },
+	{ "Fog", &CWeatherType::fog },
+	{ "RippleBumpiness", &CWeatherType::rippleBumpiness },
+	{ "RippleMinBumpiness", &CWeatherType::rippleMinBumpiness },
+	{ "RippleMaxBumpiness", &CWeatherType::rippleMaxBumpiness },
+	{ "RippleBumpinessWindScale", &CWeatherType::rippleBumpinessWindScale },
+	{ "RippleSpeed", &CWeatherType::rippleSpeed },
+	{ "RippleDisturb", &CWeatherType::rippleDisturb },
+	{ "RippleVelocityTransfer", &CWeatherType::rippleVelocityTransfer },
+	{ "OceanBumpiness", &CWeatherType::oceanBumpiness },
+	{ "DeepOceanScale", &CWeatherType::deepOceanScale },
+	{ "OceanNoiseMinAmplitude", &CWeatherType::oceanNoiseMinAmplitude },
+	{ "OceanWaveAmplitude", &CWeatherType::oceanWaveAmplitude },
+	{ "ShoreWaveAmplitude", &CWeatherType::shoreWaveAmplitude },
+	{ "OceanWaveWindScale", &CWeatherType::oceanWaveWindScale },
+	{ "ShoreWaveWindScale", &CWeatherType::shoreWaveWindScale },
+	{ "OceanWaveMinAmplitude", &CWeatherType::oceanWaveMinAmplitude },
+	{ "ShoreWaveMinAmplitude", &CWeatherType::shoreWaveMinAmplitude },
+	{ "OceanWaveMaxAmplitude", &CWeatherType::oceanWaveMaxAmplitude },
+	{ "ShoreWaveMaxAmplitude", &CWeatherType::shoreWaveMaxAmplitude },
+	{ "OceanFoamIntensity", &CWeatherType::oceanFoamIntensity },
+};
+
+template <int Build>
+static CWeatherType* GetWeatherTypeArgument(fx::ScriptContext& context, const char* nativeName)
+{
+	auto& weather = *g_weather<Build>;
+	auto weatherName = context.CheckArgument<const char*>(0);
+	int32_t typeIndex = weather.GetTypeIndex(weatherName);
+
+	if (typeIndex < 0 || uint32_t(typeIndex) >= weather.numTypes)
+	{
+		trace("unknown weather type %s passed to %s\n", weatherName, nativeName);
+		return nullptr;
+	}
+
+	return &weather.types[typeIndex];
+}
+
+static float CWeatherType::* GetWeatherTypeFloatArgument(const char* field, const char* nativeName)
+{
+	if (const auto it = g_weatherTypeFloats.find(field); it != g_weatherTypeFloats.end())
+	{
+		return it->second;
+	}
+
+	trace("unknown weather type field %s passed to %s\n", field, nativeName);
+	return nullptr;
+}
+
+template <int Build>
+static void RevertWeatherTypes()
+{
+	auto& weather = *g_weather<Build>;
+
+	for (const auto& [hash, backup] : g_weatherTypeBackups)
+	{
+		for (uint32_t i = 0; i < weather.numTypes; i++)
+		{
+			if (weather.types[i].hashName == hash)
+			{
+				weather.types[i] = backup;
+			}
+		}
+	}
+
+	g_weatherTypeBackups.clear();
+}
 
 template<typename T>
 static void AddStopCallback(T&& stopCb)
@@ -127,6 +245,80 @@ static void RegisterExtraWeatherNatives()
 		}
 
 		return context.SetResult(true);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("SET_WEATHER_TYPE_FLOAT", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "SET_WEATHER_TYPE_FLOAT");
+		auto field = GetWeatherTypeFloatArgument(context.CheckArgument<const char*>(1), "SET_WEATHER_TYPE_FLOAT");
+
+		if (!type || !field)
+		{
+			return context.SetResult(false);
+		}
+
+		g_weatherTypeBackups.try_emplace(type->hashName, *type);
+		type->*field = context.GetArgument<float>(2);
+
+		return context.SetResult(true);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("GET_WEATHER_TYPE_FLOAT", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "GET_WEATHER_TYPE_FLOAT");
+		auto field = GetWeatherTypeFloatArgument(context.CheckArgument<const char*>(1), "GET_WEATHER_TYPE_FLOAT");
+
+		if (!type || !field)
+		{
+			return context.SetResult(0.0f);
+		}
+
+		return context.SetResult(type->*field);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("SET_WEATHER_TYPE_CLOUD_SETTINGS", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "SET_WEATHER_TYPE_CLOUD_SETTINGS");
+
+		if (!type)
+		{
+			return context.SetResult(false);
+		}
+
+		g_weatherTypeBackups.try_emplace(type->hashName, *type);
+		type->cloudSettingsName = HashString(context.CheckArgument<const char*>(1));
+
+		return context.SetResult(true);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("GET_WEATHER_TYPE_CLOUD_SETTINGS", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "GET_WEATHER_TYPE_CLOUD_SETTINGS");
+
+		return context.SetResult<uint32_t>(type ? type->cloudSettingsName : 0);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("RESET_WEATHER_TYPE", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "RESET_WEATHER_TYPE");
+
+		if (!type)
+		{
+			return context.SetResult(false);
+		}
+
+		if (const auto it = g_weatherTypeBackups.find(type->hashName); it != g_weatherTypeBackups.end())
+		{
+			*type = it->second;
+			g_weatherTypeBackups.erase(it);
+		}
+
+		return context.SetResult(true);
+	});
+
+	OnKillNetworkDone.Connect([]()
+	{
+		RevertWeatherTypes<Build>();
 	});
 }
 
