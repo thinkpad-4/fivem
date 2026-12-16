@@ -2,6 +2,203 @@
 #include <ScriptEngine.h>
 #include <Timecycle.h>
 
+#if GTA_FIVE
+#include <ResourceManager.h>
+#include <VFSManager.h>
+
+#include <tinyxml2.h>
+
+#include <charconv>
+
+struct CycleFileValue
+{
+	int region;
+	int sample;
+	int varIndex;
+	float value;
+};
+
+static rage::tcCycle* GetCycleArgument(fx::ScriptContext& context, const char* nativeName)
+{
+	auto cycleName = context.CheckArgument<const char*>(0);
+	auto cycle = TheTimecycleManager->GetCycle(HashString(cycleName));
+
+	if (!cycle)
+	{
+		trace("unknown timecycle cycle %s passed to %s\n", cycleName, nativeName);
+	}
+
+	return cycle;
+}
+
+static int GetKeyframeVarIndex(int region, int sample, const char* varName, const char* nativeName)
+{
+	if (region < 0 || region >= TimecycleManager::GetCycleRegionCount())
+	{
+		trace("invalid region %d passed to %s\n", region, nativeName);
+		return -1;
+	}
+
+	if (sample < 0 || sample >= TimecycleManager::GetTimeSampleCount())
+	{
+		trace("invalid time sample %d passed to %s\n", sample, nativeName);
+		return -1;
+	}
+
+	if (const auto varInfo = TimecycleManager::GetConfigVarInfo(varName))
+	{
+		return varInfo->m_index;
+	}
+
+	trace("unknown timecycle var %s passed to %s\n", varName, nativeName);
+	return -1;
+}
+
+static bool ReadCycleFile(const char* resourceName, const char* fileName, std::vector<CycleFileValue>& values)
+{
+	fwRefContainer<fx::Resource> resource = fx::ResourceManager::GetCurrent()->GetResource(resourceName);
+
+	if (!resource.GetRef())
+	{
+		trace("unknown resource %s passed to LOAD_TIMECYCLE_CYCLE\n", resourceName);
+		return false;
+	}
+
+	std::string filePath = resource->GetPath();
+
+	if (char c = filePath[filePath.length() - 1]; c != '/' && c != '\\')
+	{
+		filePath += '/';
+	}
+
+	filePath += fileName;
+
+	fwRefContainer<vfs::Stream> stream = vfs::OpenRead(filePath);
+
+	if (!stream.GetRef())
+	{
+		trace("unable to find timecycle cycle file at %s\n", filePath.c_str());
+		return false;
+	}
+
+	auto data = stream->ReadToEnd();
+
+	tinyxml2::XMLDocument document;
+
+	if (document.Parse(reinterpret_cast<const char*>(data.data()), data.size()) != tinyxml2::XML_SUCCESS)
+	{
+		trace("failed to parse timecycle cycle file %s: %s\n", filePath.c_str(), document.ErrorName());
+		return false;
+	}
+
+	auto root = document.RootElement();
+	auto cycleElement = root ? root->FirstChildElement("cycle") : nullptr;
+
+	if (!cycleElement)
+	{
+		trace("no cycle element in timecycle cycle file %s\n", filePath.c_str());
+		return false;
+	}
+
+	static std::unordered_map<std::string, int> varIndices = []()
+	{
+		std::unordered_map<std::string, int> indices;
+
+		if (const auto varInfos = TimecycleManager::GetConfigVarInfos())
+		{
+			for (int i = 0; i < TimecycleManager::GetConfigVarInfoCount(); i++)
+			{
+				if (const auto name = TimecycleManager::GetVarInfoName(varInfos[i]))
+				{
+					indices[name] = varInfos[i].m_index;
+				}
+			}
+		}
+
+		return indices;
+	}();
+
+	// regions in file order like the game's cycle loader, as many as the regions attribute says but never past the cycle
+	int regionCount = cycleElement->IntAttribute("regions", TimecycleManager::GetCycleRegionCount());
+	regionCount = std::clamp(regionCount, 0, TimecycleManager::GetCycleRegionCount());
+
+	values.reserve(size_t(regionCount) * varIndices.size() * TimecycleManager::GetTimeSampleCount());
+
+	int region = 0;
+	auto regionElement = cycleElement->FirstChildElement("region");
+
+	while (regionElement && region < regionCount)
+	{
+		std::unordered_set<int> varsRead;
+
+		for (auto varElement = regionElement->FirstChildElement(); varElement; varElement = varElement->NextSiblingElement())
+		{
+			auto it = varIndices.find(varElement->Name());
+
+			// a var listed twice keeps its first row, like the game's cycle loader
+			if (it == varIndices.end() || !varsRead.insert(it->second).second || !varElement->GetText())
+			{
+				continue;
+			}
+
+			const char* text = varElement->GetText();
+
+			for (int sample = 0; sample < TimecycleManager::GetTimeSampleCount(); sample++)
+			{
+				text += strspn(text, " ,\t");
+
+				if (!*text)
+				{
+					break;
+				}
+
+				const char* tokenEnd = text + strcspn(text, " ,\t");
+
+				// same value as atof, which also takes a leading '+'
+				float value = 0.0f;
+				std::from_chars(text + (*text == '+'), tokenEnd, value);
+
+				values.push_back({ region, sample, it->second, value });
+				text = tokenEnd;
+			}
+		}
+
+		regionElement = regionElement->NextSiblingElement("region");
+		region++;
+	}
+
+	if (region == 0)
+	{
+		trace("no region elements in timecycle cycle file %s\n", filePath.c_str());
+		return false;
+	}
+
+	return true;
+}
+
+// like the game's cycle loader, everything the file doesn't set gets the var's default
+static void LoadCycle(rage::tcCycle& cycle, const std::vector<CycleFileValue>& values)
+{
+	const auto varInfos = TimecycleManager::GetConfigVarInfos();
+
+	for (int region = 0; region < TimecycleManager::GetCycleRegionCount(); region++)
+	{
+		for (int sample = 0; sample < TimecycleManager::GetTimeSampleCount(); sample++)
+		{
+			for (int i = 0; i < TimecycleManager::GetConfigVarInfoCount(); i++)
+			{
+				TheTimecycleManager->SetCycleVar(cycle, region, sample, varInfos[i].m_index, varInfos[i].m_value);
+			}
+		}
+	}
+
+	for (const auto& entry : values)
+	{
+		TheTimecycleManager->SetCycleVar(cycle, entry.region, entry.sample, entry.varIndex, entry.value);
+	}
+}
+#endif
+
 static InitFunction initFunction([]()
 {
 	fx::ScriptEngine::RegisterNativeHandler("ACTIVATE_TIMECYCLE_EDITOR", [=](fx::ScriptContext& context)
@@ -248,4 +445,88 @@ static InitFunction initFunction([]()
 
 		context.SetResult<int>(result);
 	});
+
+#if GTA_FIVE
+	fx::ScriptEngine::RegisterNativeHandler("LOAD_TIMECYCLE_CYCLE", [=](fx::ScriptContext& context)
+	{
+		bool result = false;
+
+		if (const auto cycle = GetCycleArgument(context, "LOAD_TIMECYCLE_CYCLE"))
+		{
+			std::vector<CycleFileValue> values;
+
+			// nothing is written unless the whole file was read
+			if (ReadCycleFile(context.CheckArgument<const char*>(1), context.CheckArgument<const char*>(2), values))
+			{
+				LoadCycle(*cycle, values);
+				result = true;
+			}
+		}
+
+		context.SetResult<bool>(result);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("SET_TIMECYCLE_KEYFRAME_VAR", [=](fx::ScriptContext& context)
+	{
+		bool result = false;
+
+		auto region = context.GetArgument<int>(1);
+		auto sample = context.GetArgument<int>(2);
+
+		if (const auto cycle = GetCycleArgument(context, "SET_TIMECYCLE_KEYFRAME_VAR"))
+		{
+			auto varIndex = GetKeyframeVarIndex(region, sample, context.CheckArgument<const char*>(3), "SET_TIMECYCLE_KEYFRAME_VAR");
+
+			if (varIndex >= 0)
+			{
+				result = TheTimecycleManager->SetCycleVar(*cycle, region, sample, varIndex, context.GetArgument<float>(4));
+			}
+		}
+
+		context.SetResult<bool>(result);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("GET_TIMECYCLE_KEYFRAME_VAR", [=](fx::ScriptContext& context)
+	{
+		float result = 0.0f;
+
+		auto region = context.GetArgument<int>(1);
+		auto sample = context.GetArgument<int>(2);
+
+		if (const auto cycle = GetCycleArgument(context, "GET_TIMECYCLE_KEYFRAME_VAR"))
+		{
+			auto varIndex = GetKeyframeVarIndex(region, sample, context.CheckArgument<const char*>(3), "GET_TIMECYCLE_KEYFRAME_VAR");
+
+			if (varIndex >= 0)
+			{
+				TheTimecycleManager->GetCycleVar(*cycle, region, sample, varIndex, &result);
+			}
+		}
+
+		context.SetResult<float>(result);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("RESET_TIMECYCLE_CYCLE", [=](fx::ScriptContext& context)
+	{
+		bool result = false;
+
+		if (const auto cycle = GetCycleArgument(context, "RESET_TIMECYCLE_CYCLE"))
+		{
+			TheTimecycleManager->ResetCycle(*cycle);
+			result = true;
+		}
+
+		context.SetResult<bool>(result);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("GET_TIMECYCLE_TIME_SAMPLE_COUNT", [=](fx::ScriptContext& context)
+	{
+		context.SetResult<int>(TimecycleManager::GetTimeSampleCount());
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("GET_TIMECYCLE_TIME_SAMPLE_HOUR", [=](fx::ScriptContext& context)
+	{
+		context.SetResult<float>(TimecycleManager::GetTimeSampleHour(context.GetArgument<int>(0)));
+	});
+#endif
 });
