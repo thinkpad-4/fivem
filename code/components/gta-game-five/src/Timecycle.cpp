@@ -347,6 +347,10 @@ void TimecycleManager::RevertChanges()
 
 	// clear backups map
 	m_modifiersBackup.clear();
+
+#if GTA_FIVE
+	RevertCycles();
+#endif
 }
 
 void TimecycleManager::FinishModifierLoad()
@@ -534,6 +538,139 @@ bool TimecycleManager::IsInsideInteriorRoom()
 {
 	return GetTickCount64() - m_lastInteriorRoomTick < 250;
 }
+
+#if GTA_FIVE
+// the game's 16-bit float, not IEEE half: no denormals or infinities, encoding truncates
+static float DecodeFloat16(uint16_t value)
+{
+	uint32_t bits = uint32_t(value) << 16;
+	uint32_t sign = bits & 0x80000000;
+	bits &= 0x7FFF0000;
+	bits = ((bits >> 3) + (bits ? 0x38000000 : 0)) | sign;
+
+	float result;
+	memcpy(&result, &bits, sizeof(result));
+	return result;
+}
+
+static uint16_t EncodeFloat16(float value)
+{
+	uint32_t bits;
+	memcpy(&bits, &value, sizeof(bits));
+
+	uint32_t exponent = 0x38000000 - (bits & 0x7FFFFFFF);
+	uint32_t inRange = uint32_t(int32_t(exponent) >> 31);
+	uint32_t overflow = uint32_t(int32_t(0x0FFFFFFF + exponent) >> 31);
+
+	exponent = ((0 - exponent) >> 13) | overflow;
+	exponent &= 0x7FFF & inRange;
+
+	return uint16_t(exponent | ((bits & 0x80000000) >> 16));
+}
+
+rage::tcCycle* TimecycleManager::GetCycle(uint32_t nameHash)
+{
+	const auto cycles = GetGameManager()->m_cycles;
+
+	// cycles only exist while a map is loaded
+	if (!cycles)
+	{
+		return nullptr;
+	}
+
+	for (int i = 0; i < *rage::tcConfig::ms_numCycles; i++)
+	{
+		if (cycles[i].m_nameHash == nameHash)
+		{
+			return &cycles[i];
+		}
+	}
+
+	return nullptr;
+}
+
+bool TimecycleManager::IsValidCycleKeyframe(int region, int sample, int varIndex)
+{
+	if (region < 0 || region >= GetCycleRegionCount() || sample < 0 || sample >= GetTimeSampleCount())
+	{
+		return false;
+	}
+
+	return varIndex >= 0 && varIndex < std::min(GetConfigVarInfoCount(), rage::tcKeyframe::kNumVars);
+}
+
+bool TimecycleManager::GetCycleVar(const rage::tcCycle& cycle, int region, int sample, int varIndex, float* value)
+{
+	if (!IsValidCycleKeyframe(region, sample, varIndex))
+	{
+		return false;
+	}
+
+	*value = DecodeFloat16(cycle.m_keyframes[region][sample].m_vars[varIndex]);
+	return true;
+}
+
+bool TimecycleManager::SetCycleVar(rage::tcCycle& cycle, int region, int sample, int varIndex, float value)
+{
+	if (!IsValidCycleKeyframe(region, sample, varIndex))
+	{
+		return false;
+	}
+
+	EnsureCycleBackup(cycle);
+
+	cycle.m_keyframes[region][sample].m_vars[varIndex] = EncodeFloat16(value);
+	return true;
+}
+
+void TimecycleManager::EnsureCycleBackup(const rage::tcCycle& cycle)
+{
+	m_cycleBackups.try_emplace(cycle.m_nameHash, cycle);
+}
+
+void TimecycleManager::ResetCycle(rage::tcCycle& cycle)
+{
+	if (const auto it = m_cycleBackups.find(cycle.m_nameHash); it != m_cycleBackups.end())
+	{
+		memcpy(cycle.m_keyframes, it->second.m_keyframes, sizeof(cycle.m_keyframes));
+		m_cycleBackups.erase(it);
+	}
+}
+
+void TimecycleManager::RevertCycles()
+{
+	// the map stays loaded across a reconnect, changes would carry over to the next server
+	for (const auto& [hash, backup] : m_cycleBackups)
+	{
+		if (const auto cycle = GetCycle(hash))
+		{
+			memcpy(cycle->m_keyframes, backup.m_keyframes, sizeof(cycle->m_keyframes));
+		}
+	}
+
+	m_cycleBackups.clear();
+}
+
+int TimecycleManager::GetCycleRegionCount()
+{
+	return rage::tcCycle::kNumRegions;
+}
+
+int TimecycleManager::GetTimeSampleCount()
+{
+	return std::min(int(rage::tcConfig::ms_timeSampleInfo->GetCount()), rage::tcCycle::kNumTimeSamples);
+}
+
+float TimecycleManager::GetTimeSampleHour(int sample)
+{
+	if (sample < 0 || sample >= GetTimeSampleCount())
+	{
+		return -1.0f;
+	}
+
+	return (*rage::tcConfig::ms_timeSampleInfo)[sample].m_hour;
+}
+#endif
 
 #if IS_RDR3
 void TimecycleManager::StoreVarInfoName(const std::string& name)
@@ -871,6 +1008,13 @@ static HookFunction hookFunction([]()
 	static_assert(sizeof(rage::tcModifier) == 0x28);
 	static_assert(sizeof(rage::atBinaryMap<void*>) == 0x18);
 
+#if GTA_FIVE
+	static_assert(sizeof(rage::tcKeyframe) == 0x360);
+	static_assert(sizeof(rage::tcCycle) == 0x57E0);
+	static_assert(offsetof(rage::tcCycle, m_nameHash) == 0x57C0);
+	static_assert(offsetof(rage::tcManager, m_cycles) == 0x68);
+#endif
+
 	{
 #if GTA_FIVE
 		auto location = hook::get_pattern<char>("7E 6E 45 33 F6");
@@ -881,6 +1025,20 @@ static HookFunction hookFunction([]()
 		rage::tcConfig::ms_numVars = hook::get_address<int*>(location - 6, 2, 6);
 		rage::tcConfig::ms_pVarInfos = hook::get_address<rage::tcVarInfo**>(location + 5, 3, 7);
 	}
+
+#if GTA_FIVE
+	{
+		// cycle lookup by name hash, reads the cycle count then m_cycles (+0x68) and m_nameHash (+0x57C0)
+		auto location = hook::get_pattern<char>("0F B7 05 ? ? ? ? 45 33 C0 45 8B C8 44 8B D0 85 C0 7E ? 48 8B 41 68 48 05 C0 57 00 00");
+		rage::tcConfig::ms_numCycles = hook::get_address<uint16_t*>(location, 3, 7);
+	}
+
+	{
+		// count of tcConfig::ms_timeSampleInfo, the array pointer is 8 bytes before it
+		auto location = hook::get_pattern<char>("44 0F B7 15 ? ? ? ? 33 DB 45 85 D2 0F 84");
+		rage::tcConfig::ms_timeSampleInfo = reinterpret_cast<atArray<rage::tcTimeSampleInfo>*>(hook::get_address<char*>(location, 4, 8) - 8);
+	}
+#endif
 
 	{
 #if GTA_FIVE

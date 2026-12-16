@@ -59,10 +59,40 @@ struct tcVarInfo
 	char end[12];
 };
 
+#if GTA_FIVE
+struct tcTimeSampleInfo
+{
+	float m_hour;
+	float m_duration;
+};
+
+struct tcKeyframe
+{
+	static constexpr int kNumVars = 432; // 429 vars, padded to 16
+
+	uint16_t m_vars[kNumVars]; // the game's 16-bit floats
+};
+
+struct tcCycle
+{
+	static constexpr int kNumRegions = 2;
+	static constexpr int kNumTimeSamples = 13;
+
+	tcKeyframe m_keyframes[kNumRegions][kNumTimeSamples];
+	uint32_t m_nameHash;
+	char pad[0x1C];
+};
+#endif
+
 struct tcConfig // see "rage::tcManager::Init"
 {
 	static int* ms_numVars;
 	static tcVarInfo** ms_pVarInfos;
+
+#if GTA_FIVE
+	static uint16_t* ms_numCycles; // number of loaded cycles
+	static atArray<tcTimeSampleInfo>* ms_timeSampleInfo;
+#endif
 };
 
 class tcManager
@@ -79,6 +109,10 @@ private:
 public:
 	atArray<tcModifier*> m_modifiers;
 	atBinaryMap<tcModifier*> m_modifiersMap; // map for fast lookup?
+
+#if GTA_FIVE
+	tcCycle* m_cycles; // +0x68
+#endif
 	// etc...
 
 public:
@@ -87,6 +121,10 @@ public:
 
 int* tcConfig::ms_numVars;
 tcVarInfo** tcConfig::ms_pVarInfos;
+#if GTA_FIVE
+uint16_t* tcConfig::ms_numCycles;
+atArray<tcTimeSampleInfo>* tcConfig::ms_timeSampleInfo;
+#endif
 tcManager* tcManager::ms_Instance;
 }
 
@@ -112,6 +150,10 @@ private:
 	std::map<uint32_t, std::string> m_originalNames; // names that were gathered from data files
 	std::map<uint32_t, std::string> m_customNames; // names of custom timecycles that were created in code
 	std::map<uint32_t, rage::tcModifier*> m_modifiersBackup; // backups of original modifiers
+
+#if GTA_FIVE
+	std::map<uint32_t, rage::tcCycle> m_cycleBackups; // cycles as they were before the first change
+#endif
 
 #if IS_RDR3
 	static std::map<uint32_t, std::string> ms_varInfoNames; // all stored param name strings
@@ -149,6 +191,17 @@ public:
 	void MarkInsideInteriorRoom();
 	bool IsInsideInteriorRoom();
 
+#if GTA_FIVE
+	rage::tcCycle* GetCycle(uint32_t nameHash);
+	bool GetCycleVar(const rage::tcCycle& cycle, int region, int sample, int varIndex, float* value);
+	bool SetCycleVar(rage::tcCycle& cycle, int region, int sample, int varIndex, float value);
+	void ResetCycle(rage::tcCycle& cycle);
+
+	static int GetCycleRegionCount();
+	static int GetTimeSampleCount();
+	static float GetTimeSampleHour(int sample);
+#endif
+
 	static rage::tcManager* GetGameManager(); // get pointer to instance of RAGE timecycle manager
 	static TimecycleScriptData* GetScriptData(); // get "script" data, seems to be struct that is used in natives
 	static rage::tcVarInfo* GetConfigVarInfo(const std::string& paramName, bool search = false);
@@ -175,6 +228,12 @@ private:
 	void RemoveCustomTimecycleName(uint32_t hash);
 	void RemoveTimecycle(uint32_t hash);
 	void RemoveTimecycleBackup(uint32_t hash);
+
+#if GTA_FIVE
+	bool IsValidCycleKeyframe(int region, int sample, int varIndex);
+	void EnsureCycleBackup(const rage::tcCycle& cycle);
+	void RevertCycles();
+#endif
 
 	static void AddTimecycleToList(rage::tcModifier& modifier, bool sort = true);
 	static void FinishModifierLoad();
