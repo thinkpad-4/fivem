@@ -10,7 +10,7 @@ game: gta5
 BOOL RESET_WEATHER_TYPE(char* weatherName);
 ```
 
-Restores a weather type to the values it was loaded with, undoing all changes made by the weather type setters.
+Restores a weather type to the values it was loaded with, undoing all changes made by the weather type setters and loaders.
 
 ## Parameters
 

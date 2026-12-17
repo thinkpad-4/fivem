@@ -4,7 +4,11 @@
 #include <ScriptEngine.h>
 
 #include <Resource.h>
+#include <ResourceManager.h>
+#include <VFSManager.h>
 #include <fxScripting.h>
+
+#include <tinyxml2.h>
 
 #include "CrossBuildRuntime.h"
 #include "GameInit.h"
@@ -151,6 +155,108 @@ static uint32_t GetGpuFxSettingHash(int system, int32_t index)
 	}
 
 	return *reinterpret_cast<uint32_t*>(settings + 0x30 + index * 0x160);
+}
+
+// read like the game reads weather.xml: anything the item doesn't set is 0, false or none
+// source is only used in messages: "file <path>" or "passed to <native>"
+static bool ParseWeatherTypeItem(const char* data, size_t size, const std::string& source, CWeatherType& item)
+{
+	tinyxml2::XMLDocument document;
+
+	if (document.Parse(data, size) != tinyxml2::XML_SUCCESS)
+	{
+		trace("failed to parse weather type %s: %s\n", source.c_str(), document.ErrorName());
+		return false;
+	}
+
+	auto root = document.RootElement();
+
+	if (!root)
+	{
+		trace("no item element in weather type %s\n", source.c_str());
+		return false;
+	}
+
+	for (const auto& [name, field] : g_weatherTypeFloats)
+	{
+		item.*field = 0.0f;
+
+		if (auto element = root->FirstChildElement(name.c_str()); element && element->QueryFloatAttribute("value", &(item.*field)) != tinyxml2::XML_SUCCESS)
+		{
+			trace("invalid %s value in weather type %s\n", name.c_str(), source.c_str());
+			return false;
+		}
+	}
+
+	for (const auto& [name, field] : g_weatherTypeBools)
+	{
+		item.*field = false;
+
+		if (auto element = root->FirstChildElement(name.c_str()); element && element->QueryBoolAttribute("value", &(item.*field)) != tinyxml2::XML_SUCCESS)
+		{
+			trace("invalid %s value in weather type %s\n", name.c_str(), source.c_str());
+			return false;
+		}
+	}
+
+	for (const auto& [name, particle] : g_weatherTypeParticles)
+	{
+		const auto& [field, system] = particle;
+		auto element = root->FirstChildElement((name + "SettingName").c_str());
+		std::string settingName = element && element->GetText() ? element->GetText() : "";
+
+		uint32_t hash = HashString(settingName.c_str());
+		item.*field = g_gpuFxGetSettingIndex(g_gpuFxSystems[system], &hash);
+
+		// unknown settings are none like in the game, vanilla files use "-" for none
+		if (item.*field < 0 && !settingName.empty() && settingName != "-")
+		{
+			trace("unknown %s particle setting %s in weather type %s, using none\n", name.c_str(), settingName.c_str(), source.c_str());
+		}
+	}
+
+	auto cloudElement = root->FirstChildElement("CloudSettingsName");
+	item.cloudSettingsName = HashString(cloudElement && cloudElement->GetText() ? cloudElement->GetText() : "");
+
+	return true;
+}
+
+static void LoadWeatherTypeItem(CWeatherType& type, const CWeatherType& item)
+{
+	g_weatherTypeBackups.try_emplace(type.hashName, type);
+	type = item;
+}
+
+static bool ReadWeatherTypeFile(const char* resourceName, const char* fileName, CWeatherType& item)
+{
+	fwRefContainer<fx::Resource> resource = fx::ResourceManager::GetCurrent()->GetResource(resourceName);
+
+	if (!resource.GetRef())
+	{
+		trace("unknown resource %s passed to LOAD_WEATHER_TYPE\n", resourceName);
+		return false;
+	}
+
+	std::string filePath = resource->GetPath();
+
+	if (char c = filePath[filePath.length() - 1]; c != '/' && c != '\\')
+	{
+		filePath += '/';
+	}
+
+	filePath += fileName;
+
+	fwRefContainer<vfs::Stream> stream = vfs::OpenRead(filePath);
+
+	if (!stream.GetRef())
+	{
+		trace("unable to find weather type file at %s\n", filePath.c_str());
+		return false;
+	}
+
+	auto data = stream->ReadToEnd();
+
+	return ParseWeatherTypeItem(reinterpret_cast<const char*>(data.data()), data.size(), "file " + filePath, item);
 }
 
 template <int Build>
@@ -420,6 +526,50 @@ static void RegisterExtraWeatherNatives()
 		auto type = GetWeatherTypeArgument<Build>(context, "GET_WEATHER_TYPE_CLOUD_SETTINGS");
 
 		return context.SetResult<uint32_t>(type ? type->cloudSettingsName : 0);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("LOAD_WEATHER_TYPE", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "LOAD_WEATHER_TYPE");
+
+		if (!type)
+		{
+			return context.SetResult(false);
+		}
+
+		// nothing is written unless the whole file was read
+		CWeatherType item = *type;
+
+		if (!ReadWeatherTypeFile(context.CheckArgument<const char*>(1), context.CheckArgument<const char*>(2), item))
+		{
+			return context.SetResult(false);
+		}
+
+		LoadWeatherTypeItem(*type, item);
+
+		return context.SetResult(true);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("LOAD_WEATHER_TYPE_FROM_STRING", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "LOAD_WEATHER_TYPE_FROM_STRING");
+
+		if (!type)
+		{
+			return context.SetResult(false);
+		}
+
+		std::string_view xml = context.CheckArgument<const char*>(1);
+		CWeatherType item = *type;
+
+		if (!ParseWeatherTypeItem(xml.data(), xml.size(), "passed to LOAD_WEATHER_TYPE_FROM_STRING", item))
+		{
+			return context.SetResult(false);
+		}
+
+		LoadWeatherTypeItem(*type, item);
+
+		return context.SetResult(true);
 	});
 
 	fx::ScriptEngine::RegisterNativeHandler("RESET_WEATHER_TYPE", [](fx::ScriptContext& context)
