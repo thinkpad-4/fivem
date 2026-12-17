@@ -124,6 +124,29 @@ static const std::map<std::string, float CWeatherType::*, std::less<>> g_weather
 	{ "OceanFoamIntensity", &CWeatherType::oceanFoamIntensity },
 };
 
+// gpu particle system: setting count at +0, 0x160 byte settings from +0x30 starting with the name hash
+static char* g_gpuFxSystems[3];
+static int32_t (*g_gpuFxGetSettingIndex)(char* system, const uint32_t* hash);
+
+// index into the matching gpu fx system's settings, -1 is none
+static const std::map<std::string, std::pair<int32_t CWeatherType::*, int>, std::less<>> g_weatherTypeParticles = {
+	{ "Drop", { &CWeatherType::dropSettingIndex, 0 } },
+	{ "Mist", { &CWeatherType::mistSettingIndex, 1 } },
+	{ "Ground", { &CWeatherType::groundSettingIndex, 2 } },
+};
+
+static uint32_t GetGpuFxSettingHash(int system, int32_t index)
+{
+	auto settings = g_gpuFxSystems[system];
+
+	if (index < 0 || uint32_t(index) >= *reinterpret_cast<uint32_t*>(settings))
+	{
+		return 0;
+	}
+
+	return *reinterpret_cast<uint32_t*>(settings + 0x30 + index * 0x160);
+}
+
 template <int Build>
 static CWeatherType* GetWeatherTypeArgument(fx::ScriptContext& context, const char* nativeName)
 {
@@ -276,6 +299,66 @@ static void RegisterExtraWeatherNatives()
 		return context.SetResult(type->*field);
 	});
 
+	fx::ScriptEngine::RegisterNativeHandler("SET_WEATHER_TYPE_PARTICLES", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "SET_WEATHER_TYPE_PARTICLES");
+		auto fieldName = context.CheckArgument<const char*>(1);
+		auto settingName = context.GetArgument<const char*>(2);
+		auto it = g_weatherTypeParticles.find(fieldName);
+
+		if (it == g_weatherTypeParticles.end())
+		{
+			trace("unknown weather type particle field %s passed to SET_WEATHER_TYPE_PARTICLES\n", fieldName);
+			return context.SetResult(false);
+		}
+
+		if (!type)
+		{
+			return context.SetResult(false);
+		}
+
+		const auto& [field, system] = it->second;
+		int32_t index = -1;
+
+		if (settingName && settingName[0])
+		{
+			uint32_t hash = HashString(settingName);
+			index = g_gpuFxGetSettingIndex(g_gpuFxSystems[system], &hash);
+
+			if (index < 0)
+			{
+				trace("unknown %s particle setting %s passed to SET_WEATHER_TYPE_PARTICLES\n", fieldName, settingName);
+				return context.SetResult(false);
+			}
+		}
+
+		g_weatherTypeBackups.try_emplace(type->hashName, *type);
+		type->*field = index;
+
+		return context.SetResult(true);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("GET_WEATHER_TYPE_PARTICLES", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "GET_WEATHER_TYPE_PARTICLES");
+		auto fieldName = context.CheckArgument<const char*>(1);
+		auto it = g_weatherTypeParticles.find(fieldName);
+
+		if (it == g_weatherTypeParticles.end())
+		{
+			trace("unknown weather type particle field %s passed to GET_WEATHER_TYPE_PARTICLES\n", fieldName);
+			return context.SetResult<uint32_t>(0);
+		}
+
+		if (!type)
+		{
+			return context.SetResult<uint32_t>(0);
+		}
+
+		const auto& [field, system] = it->second;
+		return context.SetResult<uint32_t>(GetGpuFxSettingHash(system, type->*field));
+	});
+
 	fx::ScriptEngine::RegisterNativeHandler("SET_WEATHER_TYPE_CLOUD_SETTINGS", [](fx::ScriptContext& context)
 	{
 		auto type = GetWeatherTypeArgument<Build>(context, "SET_WEATHER_TYPE_CLOUD_SETTINGS");
@@ -398,5 +481,18 @@ static HookFunction hookFunction([]()
 		{
 			g_weatherNetFlag = hook::get_address<bool*>(location + 2);
 		}
+	}
+
+	{
+		// setting lookups in the weather.xml type loader, each ends in the store to its CWeatherType field
+		auto drop = hook::get_pattern<char>("48 8D 54 24 30 48 8D 0D ? ? ? ? 89 44 24 30 E8 ? ? ? ? 48 63 0F 48 69 C9 C4 00 00 00 89 44 39 2C");
+		auto mist = hook::get_pattern<char>("48 8D 54 24 30 48 8D 0D ? ? ? ? 89 44 24 30 E8 ? ? ? ? 48 63 0F 48 69 C9 C4 00 00 00 89 44 39 30");
+		auto ground = hook::get_pattern<char>("48 8D 54 24 30 48 8D 0D ? ? ? ? 89 44 24 30 E8 ? ? ? ? 48 63 0F 48 69 C9 C4 00 00 00 89 44 39 34");
+
+		hook::set_call(&g_gpuFxGetSettingIndex, drop + 16);
+
+		g_gpuFxSystems[0] = hook::get_address<char*>(drop + 8);
+		g_gpuFxSystems[1] = hook::get_address<char*>(mist + 8);
+		g_gpuFxSystems[2] = hook::get_address<char*>(ground + 8);
 	}
 });
