@@ -124,6 +124,12 @@ static const std::map<std::string, float CWeatherType::*, std::less<>> g_weather
 	{ "OceanFoamIntensity", &CWeatherType::oceanFoamIntensity },
 };
 
+// names as used in weather.xml
+static const std::map<std::string, bool CWeatherType::*, std::less<>> g_weatherTypeBools = {
+	{ "Lightning", &CWeatherType::lightning },
+	{ "Sandstorm", &CWeatherType::sandstorm },
+};
+
 // gpu particle system: setting count at +0, 0x160 byte settings from +0x30 starting with the name hash
 static char* g_gpuFxSystems[3];
 static int32_t (*g_gpuFxGetSettingIndex)(char* system, const uint32_t* hash);
@@ -166,6 +172,17 @@ static CWeatherType* GetWeatherTypeArgument(fx::ScriptContext& context, const ch
 static float CWeatherType::* GetWeatherTypeFloatArgument(const char* field, const char* nativeName)
 {
 	if (const auto it = g_weatherTypeFloats.find(field); it != g_weatherTypeFloats.end())
+	{
+		return it->second;
+	}
+
+	trace("unknown weather type field %s passed to %s\n", field, nativeName);
+	return nullptr;
+}
+
+static bool CWeatherType::* GetWeatherTypeBoolArgument(const char* field, const char* nativeName)
+{
+	if (const auto it = g_weatherTypeBools.find(field); it != g_weatherTypeBools.end())
 	{
 		return it->second;
 	}
@@ -297,6 +314,30 @@ static void RegisterExtraWeatherNatives()
 		}
 
 		return context.SetResult(type->*field);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("SET_WEATHER_TYPE_BOOL", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "SET_WEATHER_TYPE_BOOL");
+		auto field = GetWeatherTypeBoolArgument(context.CheckArgument<const char*>(1), "SET_WEATHER_TYPE_BOOL");
+
+		if (!type || !field)
+		{
+			return context.SetResult(false);
+		}
+
+		g_weatherTypeBackups.try_emplace(type->hashName, *type);
+		type->*field = context.GetArgument<bool>(2);
+
+		return context.SetResult(true);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("GET_WEATHER_TYPE_BOOL", [](fx::ScriptContext& context)
+	{
+		auto type = GetWeatherTypeArgument<Build>(context, "GET_WEATHER_TYPE_BOOL");
+		auto field = GetWeatherTypeBoolArgument(context.CheckArgument<const char*>(1), "GET_WEATHER_TYPE_BOOL");
+
+		return context.SetResult(type && field ? type->*field : false);
 	});
 
 	fx::ScriptEngine::RegisterNativeHandler("SET_WEATHER_TYPE_PARTICLES", [](fx::ScriptContext& context)
