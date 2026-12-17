@@ -10,7 +10,7 @@ game: gta5
 BOOL RESET_TIMECYCLE_CYCLE(char* cycleName);
 ```
 
-Restores a timecycle cycle to the values it was loaded with, undoing [SET_TIMECYCLE_KEYFRAME_VAR](#_0xB650CDF5) and [LOAD_TIMECYCLE_CYCLE](#_0xEDF2B005).
+Restores a timecycle cycle to the values it was loaded with, undoing [SET_TIMECYCLE_KEYFRAME_VAR](#_0xB650CDF5) and the cycle loaders.
 
 ## Parameters
 

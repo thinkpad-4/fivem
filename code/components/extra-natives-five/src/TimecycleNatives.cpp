@@ -54,40 +54,14 @@ static int GetKeyframeVarIndex(int region, int sample, const char* varName, cons
 	return -1;
 }
 
-static bool ReadCycleFile(const char* resourceName, const char* fileName, std::vector<CycleFileValue>& values)
+// source is only used in messages: "file <path>" or "passed to <native>"
+static bool ParseCycle(const char* data, size_t size, const std::string& source, std::vector<CycleFileValue>& values)
 {
-	fwRefContainer<fx::Resource> resource = fx::ResourceManager::GetCurrent()->GetResource(resourceName);
-
-	if (!resource.GetRef())
-	{
-		trace("unknown resource %s passed to LOAD_TIMECYCLE_CYCLE\n", resourceName);
-		return false;
-	}
-
-	std::string filePath = resource->GetPath();
-
-	if (char c = filePath[filePath.length() - 1]; c != '/' && c != '\\')
-	{
-		filePath += '/';
-	}
-
-	filePath += fileName;
-
-	fwRefContainer<vfs::Stream> stream = vfs::OpenRead(filePath);
-
-	if (!stream.GetRef())
-	{
-		trace("unable to find timecycle cycle file at %s\n", filePath.c_str());
-		return false;
-	}
-
-	auto data = stream->ReadToEnd();
-
 	tinyxml2::XMLDocument document;
 
-	if (document.Parse(reinterpret_cast<const char*>(data.data()), data.size()) != tinyxml2::XML_SUCCESS)
+	if (document.Parse(data, size) != tinyxml2::XML_SUCCESS)
 	{
-		trace("failed to parse timecycle cycle file %s: %s\n", filePath.c_str(), document.ErrorName());
+		trace("failed to parse timecycle cycle %s: %s\n", source.c_str(), document.ErrorName());
 		return false;
 	}
 
@@ -96,7 +70,7 @@ static bool ReadCycleFile(const char* resourceName, const char* fileName, std::v
 
 	if (!cycleElement)
 	{
-		trace("no cycle element in timecycle cycle file %s\n", filePath.c_str());
+		trace("no cycle element in timecycle cycle %s\n", source.c_str());
 		return false;
 	}
 
@@ -169,11 +143,43 @@ static bool ReadCycleFile(const char* resourceName, const char* fileName, std::v
 
 	if (region == 0)
 	{
-		trace("no region elements in timecycle cycle file %s\n", filePath.c_str());
+		trace("no region elements in timecycle cycle %s\n", source.c_str());
 		return false;
 	}
 
 	return true;
+}
+
+static bool ReadCycleFile(const char* resourceName, const char* fileName, std::vector<CycleFileValue>& values)
+{
+	fwRefContainer<fx::Resource> resource = fx::ResourceManager::GetCurrent()->GetResource(resourceName);
+
+	if (!resource.GetRef())
+	{
+		trace("unknown resource %s passed to LOAD_TIMECYCLE_CYCLE\n", resourceName);
+		return false;
+	}
+
+	std::string filePath = resource->GetPath();
+
+	if (char c = filePath[filePath.length() - 1]; c != '/' && c != '\\')
+	{
+		filePath += '/';
+	}
+
+	filePath += fileName;
+
+	fwRefContainer<vfs::Stream> stream = vfs::OpenRead(filePath);
+
+	if (!stream.GetRef())
+	{
+		trace("unable to find timecycle cycle file at %s\n", filePath.c_str());
+		return false;
+	}
+
+	auto data = stream->ReadToEnd();
+
+	return ParseCycle(reinterpret_cast<const char*>(data.data()), data.size(), "file " + filePath, values);
 }
 
 // like the game's cycle loader, everything the file doesn't set gets the var's default
@@ -457,6 +463,25 @@ static InitFunction initFunction([]()
 
 			// nothing is written unless the whole file was read
 			if (ReadCycleFile(context.CheckArgument<const char*>(1), context.CheckArgument<const char*>(2), values))
+			{
+				LoadCycle(*cycle, values);
+				result = true;
+			}
+		}
+
+		context.SetResult<bool>(result);
+	});
+
+	fx::ScriptEngine::RegisterNativeHandler("LOAD_TIMECYCLE_CYCLE_FROM_STRING", [=](fx::ScriptContext& context)
+	{
+		bool result = false;
+
+		if (const auto cycle = GetCycleArgument(context, "LOAD_TIMECYCLE_CYCLE_FROM_STRING"))
+		{
+			std::string_view xml = context.CheckArgument<const char*>(1);
+			std::vector<CycleFileValue> values;
+
+			if (ParseCycle(xml.data(), xml.size(), "passed to LOAD_TIMECYCLE_CYCLE_FROM_STRING", values))
 			{
 				LoadCycle(*cycle, values);
 				result = true;
